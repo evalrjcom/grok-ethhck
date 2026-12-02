@@ -101,7 +101,6 @@ TECHNIQUES = {
     },
 }
 
-# Ordered tool-chain stages (tactic progression)
 CHAIN_ORDER = [
     "Initial Access",
     "Execution",
@@ -117,9 +116,10 @@ CHAIN_ORDER = [
     "Impact",
 ]
 
-# ---------------------------------------------------------------------------
-# ELF / Binary helpers
-# ---------------------------------------------------------------------------
+MAX_FILE_SIZE = 100 * 1024 * 1024  # hard cap to prevent OOM on huge binaries
+MAX_STRINGS = 50000                # bound string extraction
+
+
 def entropy(data: bytes) -> float:
     if not data:
         return 0.0
@@ -127,46 +127,63 @@ def entropy(data: bytes) -> float:
     for b in data:
         freq[b] += 1
     ent = 0.0
+    length = len(data)
     for c in freq:
         if c:
-            p = c / len(data)
+            p = c / length
             ent -= p * math.log2(p)
     return round(ent, 3)
 
 
 def run_cmd(cmd):
+    """Run external tool with timeout; return empty string on any failure."""
     try:
-        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=30)
-    except Exception:
+        return subprocess.check_output(
+            cmd, stderr=subprocess.DEVNULL, text=True, timeout=30
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
         return ""
 
 
 def parse_elf_header_pure(path: str) -> dict:
     """Minimal pure-Python ELF header parser (fallback)."""
-    info = {"valid": False, "arch": "unknown", "type": "unknown", "entry": 0}
+    info = {"valid": False, "arch": "unknown", "type": "unknown", "entry": 0, "class": "unknown"}
     try:
         with open(path, "rb") as f:
             magic = f.read(4)
             if magic != b"\x7fELF":
                 return info
             info["valid"] = True
-            ei_class = f.read(1)[0]
-            info["class"] = "ELF64" if ei_class == 2 else "ELF32"
+            ei_class = f.read(1)
+            if not ei_class:
+                return info
+            ei_class = ei_class[0]
+            info["class"] = "ELF64" if ei_class == 2 else "ELF32" if ei_class == 1 else "unknown"
             f.seek(16)
-            e_type = struct.unpack("<H", f.read(2))[0]
+            raw = f.read(2)
+            if len(raw) < 2:
+                return info
+            e_type = struct.unpack("<H", raw)[0]
             info["type"] = {1: "REL", 2: "EXEC", 3: "DYN", 4: "CORE"}.get(e_type, str(e_type))
             f.seek(18)
-            e_machine = struct.unpack("<H", f.read(2))[0]
+            raw = f.read(2)
+            if len(raw) < 2:
+                return info
+            e_machine = struct.unpack("<H", raw)[0]
             machines = {3: "x86", 62: "x86-64", 40: "ARM", 183: "AArch64", 8: "MIPS"}
             info["arch"] = machines.get(e_machine, f"machine_{e_machine}")
             if ei_class == 2:
                 f.seek(24)
-                info["entry"] = struct.unpack("<Q", f.read(8))[0]
+                raw = f.read(8)
+                if len(raw) == 8:
+                    info["entry"] = struct.unpack("<Q", raw)[0]
             else:
                 f.seek(24)
-                info["entry"] = struct.unpack("<I", f.read(4))[0]
-    except Exception:
-        pass
+                raw = f.read(4)
+                if len(raw) == 4:
+                    info["entry"] = struct.unpack("<I", raw)[0]
+    except (OSError, struct.error, ValueError) as e:
+        info["parse_error"] = str(e)
     return info
 
 
@@ -184,7 +201,6 @@ def extract_with_readelf(path: str) -> dict:
         return result
     result["readelf_available"] = True
 
-    # Dynamic symbols / imports
     dyn = run_cmd(["readelf", "-d", path])
     for line in dyn.splitlines():
         if "NEEDED" in line:
@@ -194,7 +210,6 @@ def extract_with_readelf(path: str) -> dict:
         if "RPATH" in line or "RUNPATH" in line:
             result["dynamic"].append(line.strip())
 
-    # Symbol table (imports)
     syms = run_cmd(["readelf", "-s", "--dyn-syms", path])
     for line in syms.splitlines():
         if "FUNC" in line or "UND" in line:
@@ -204,7 +219,6 @@ def extract_with_readelf(path: str) -> dict:
                 if name and name != "Name":
                     result["symbols"].append(name)
 
-    # Sections
     secs = run_cmd(["readelf", "-S", path])
     for line in secs.splitlines():
         if line.strip().startswith("[") and "]" in line:
@@ -215,41 +229,44 @@ def extract_with_readelf(path: str) -> dict:
 
 def extract_strings(path: str, min_len=5) -> list:
     out = run_cmd(["strings", "-n", str(min_len), path])
-    return [s.strip() for s in out.splitlines() if s.strip()] if out else []
+    if not out:
+        return []
+    lines = [s.strip() for s in out.splitlines() if s.strip()]
+    return lines[:MAX_STRINGS]
 
 
 def analyze_file_entropy(path: str) -> dict:
-    """Compute overall and per-section entropy (simple full-file)."""
+    """Compute overall entropy with size guard."""
     try:
-        data = Path(path).read_bytes()
+        size = os.path.getsize(path)
+        if size > MAX_FILE_SIZE:
+            return {"size": size, "entropy": 0.0, "high_entropy": False, "skipped": "too_large"}
+        with open(path, "rb") as f:
+            data = f.read(min(size, MAX_FILE_SIZE))
+        ent = entropy(data)
         return {
-            "size": len(data),
-            "entropy": entropy(data),
-            "high_entropy": entropy(data) > 7.0,
+            "size": size,
+            "entropy": ent,
+            "high_entropy": ent > 7.0,
         }
-    except Exception:
-        return {"size": 0, "entropy": 0.0, "high_entropy": False}
+    except OSError as e:
+        return {"size": 0, "entropy": 0.0, "high_entropy": False, "error": str(e)}
 
 
-# ---------------------------------------------------------------------------
-# Mapping engine
-# ---------------------------------------------------------------------------
-def map_indicators(symbols: list, strings: list, entropy_info: dict, elf_info: dict) -> dict:
+def map_indicators(symbols: list, strings: list, entropy_info: dict) -> dict:
+    """Map indicators to techniques."""
     found = defaultdict(list)
-    all_text = " ".join(symbols + strings).lower()
+    symbol_set = {s.lower() for s in symbols}
+    string_blob = " ".join(strings).lower() if strings else ""
 
     for tid, tech in TECHNIQUES.items():
         for ind in tech["indicators"]:
-            if ind.lower() in all_text or ind.lower() in " ".join(symbols).lower():
+            ind_l = ind.lower()
+            if ind_l in symbol_set or (string_blob and ind_l in string_blob):
                 found[tid].append(ind)
-        # Special structural checks
         if tid == "T1027" and entropy_info.get("high_entropy"):
             found[tid].append("high_entropy_section")
-        if tid == "T1222.002" and os.access(path if "path" in dir() else "", os.X_OK):
-            # setuid check done outside
-            pass
 
-    # Deduplicate evidence
     mapped = {}
     for tid, evidence in found.items():
         if evidence:
@@ -263,7 +280,6 @@ def map_indicators(symbols: list, strings: list, entropy_info: dict, elf_info: d
 
 
 def build_toolchain(mapped: dict) -> list:
-    """Build ordered attack tool chain from matched techniques."""
     by_tactic = defaultdict(list)
     for tid, info in mapped.items():
         for tactic in info["tactics"]:
@@ -277,7 +293,6 @@ def build_toolchain(mapped: dict) -> list:
     chain = []
     for tactic in CHAIN_ORDER:
         if tactic in by_tactic:
-            # Sort by score descending within tactic
             techs = sorted(by_tactic[tactic], key=lambda x: -x["score"])
             for t in techs:
                 chain.append({
@@ -290,44 +305,53 @@ def build_toolchain(mapped: dict) -> list:
     return chain
 
 
-# ---------------------------------------------------------------------------
-# Main analysis
-# ---------------------------------------------------------------------------
 def analyze(path: str) -> dict:
+    path = os.path.abspath(path)
     if not os.path.isfile(path):
         return {"error": f"File not found: {path}"}
+    try:
+        if os.path.getsize(path) > MAX_FILE_SIZE:
+            return {"error": f"File exceeds {MAX_FILE_SIZE} byte limit"}
+    except OSError as e:
+        return {"error": f"Cannot stat file: {e}"}
 
     elf = parse_elf_header_pure(path)
     readelf_data = extract_with_readelf(path)
     strings = extract_strings(path)
     ent = analyze_file_entropy(path)
 
-    # setuid / setgid
-    st = os.stat(path)
-    setuid = bool(st.st_mode & 0o4000)
-    setgid = bool(st.st_mode & 0o2000)
+    try:
+        st = os.stat(path)
+        setuid = bool(st.st_mode & 0o4000)
+        setgid = bool(st.st_mode & 0o2000)
+    except OSError:
+        setuid = setgid = False
 
     symbols = readelf_data.get("symbols", [])
     needed = readelf_data.get("needed", [])
 
-    mapped = map_indicators(symbols + needed, strings, ent, elf)
+    mapped = map_indicators(symbols + needed, strings, ent)
 
-    # Extra structural mappings
     if setuid or setgid:
-        mapped.setdefault("T1222.002", {
-            "name": TECHNIQUES["T1222.002"]["name"],
-            "tactics": TECHNIQUES["T1222.002"]["tactics"],
-            "evidence": ["setuid" if setuid else "setgid"],
-            "score": 6,
-        })
+        evidence = ["setuid" if setuid else "setgid"]
+        if "T1222.002" in mapped:
+            mapped["T1222.002"]["evidence"] = sorted(set(mapped["T1222.002"]["evidence"] + evidence))
+            mapped["T1222.002"]["score"] = max(mapped["T1222.002"]["score"], 6)
+        else:
+            mapped["T1222.002"] = {
+                "name": TECHNIQUES["T1222.002"]["name"],
+                "tactics": TECHNIQUES["T1222.002"]["tactics"],
+                "evidence": evidence,
+                "score": 6,
+            }
 
     chain = build_toolchain(mapped)
 
     return {
         "file": path,
-        "size": ent["size"],
-        "entropy": ent["entropy"],
-        "high_entropy": ent["high_entropy"],
+        "size": ent.get("size", 0),
+        "entropy": ent.get("entropy", 0.0),
+        "high_entropy": ent.get("high_entropy", False),
         "elf": elf,
         "needed_libs": needed,
         "symbol_count": len(symbols),

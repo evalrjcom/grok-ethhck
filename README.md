@@ -9,11 +9,12 @@ Designed for ethical hacking labs, malware triage, defensive research, and under
 ## Features
 
 - ELF header, section, and dynamic symbol parsing (via `readelf` or pure-Python fallback)
-- String extraction and entropy analysis
+- String extraction and entropy analysis (with size and memory bounds)
 - Rule-based mapping of indicators → ATT&CK techniques (T1027, T1059.004, T1543.002, T1622, T1574.006, T1105, etc.)
 - Scored attack tool chain generation (Initial Access → Execution → Persistence → Privilege Escalation → Defense Evasion → C2 → Impact)
 - JSON and human-readable reports
 - No heavy external dependencies beyond standard Linux tools (`readelf`, `strings`)
+- Hard 100 MiB file size limit and bounded string extraction for safety
 
 ## Usage
 
@@ -67,6 +68,10 @@ This tool is for defensive analysis, security research, and authorized labs only
 ## MITRE ATT&CK
 
 Mappings are derived from the [Linux Matrix](https://attack.mitre.org/matrices/enterprise/linux/). Technique IDs and names follow official ATT&CK nomenclature.
+
+## Changelog
+
+- **Audit hardening**: Added 100 MiB file size limit, bounded string extraction (50k), improved ELF header parsing with better error handling, fixed setuid/setgid scoring to merge evidence, optimized indicator matching to avoid giant string concatenations, absolute path resolution.
 
 ## License
 
