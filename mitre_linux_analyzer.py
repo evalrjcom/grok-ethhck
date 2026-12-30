@@ -3,8 +3,9 @@
 mitre_linux_analyzer.py
 MITRE ATT&CK Linux Binary Analyzer & Attack Toolchain Builder
 
-Reads Linux ELF binaries, extracts structural, import, and string indicators,
-maps them to MITRE ATT&CK techniques, and builds a scored attack tool chain.
+Production-hardened static analysis tool for Linux ELF binaries.
+Maps structural, import, and string indicators to ATT&CK techniques
+and builds a scored attack tool chain.
 
 For defensive analysis, malware triage, and authorized security research.
 """
@@ -14,11 +15,13 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Dict, List, Optional, Set
 
 # ---------------------------------------------------------------------------
 # ATT&CK Technique Catalog (Linux-relevant subset)
@@ -116,8 +119,9 @@ CHAIN_ORDER = [
     "Impact",
 ]
 
-MAX_FILE_SIZE = 100 * 1024 * 1024  # hard cap to prevent OOM on huge binaries
-MAX_STRINGS = 50000                # bound string extraction
+MAX_FILE_SIZE = 100 * 1024 * 1024  # hard cap to prevent OOM
+MAX_STRINGS = 20000                # tighter bound
+MAX_EVIDENCE = 8                   # bound evidence lists
 
 
 def entropy(data: bytes) -> float:
@@ -135,14 +139,23 @@ def entropy(data: bytes) -> float:
     return round(ent, 3)
 
 
-def run_cmd(cmd):
-    """Run external tool with timeout; return empty string on any failure."""
+def run_cmd(cmd: List[str], timeout: int = 30) -> str:
+    """Run external tool with timeout. Returns empty string on failure."""
     try:
         return subprocess.check_output(
-            cmd, stderr=subprocess.DEVNULL, text=True, timeout=30
+            cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout
         )
     except (subprocess.SubprocessError, FileNotFoundError, OSError):
         return ""
+
+
+def is_elf(path: str) -> bool:
+    """Early magic check before any heavy work."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
 def parse_elf_header_pure(path: str) -> dict:
@@ -227,7 +240,7 @@ def extract_with_readelf(path: str) -> dict:
     return result
 
 
-def extract_strings(path: str, min_len=5) -> list:
+def extract_strings(path: str, min_len: int = 5) -> List[str]:
     out = run_cmd(["strings", "-n", str(min_len), path])
     if not out:
         return []
@@ -253,16 +266,26 @@ def analyze_file_entropy(path: str) -> dict:
         return {"size": 0, "entropy": 0.0, "high_entropy": False, "error": str(e)}
 
 
-def map_indicators(symbols: list, strings: list, entropy_info: dict) -> dict:
-    """Map indicators to techniques."""
+def _word_match(indicator: str, symbol_set: Set[str], string_blob: str) -> bool:
+    """Prefer exact symbol match; fall back to word-boundary string match to reduce FPs."""
+    ind_l = indicator.lower()
+    if ind_l in symbol_set:
+        return True
+    if not string_blob:
+        return False
+    pattern = r"\b" + re.escape(ind_l) + r"\b"
+    return bool(re.search(pattern, string_blob))
+
+
+def map_indicators(symbols: List[str], strings: List[str], entropy_info: dict) -> Dict:
+    """Map indicators to techniques with reduced false-positive matching."""
     found = defaultdict(list)
     symbol_set = {s.lower() for s in symbols}
     string_blob = " ".join(strings).lower() if strings else ""
 
     for tid, tech in TECHNIQUES.items():
         for ind in tech["indicators"]:
-            ind_l = ind.lower()
-            if ind_l in symbol_set or (string_blob and ind_l in string_blob):
+            if _word_match(ind, symbol_set, string_blob):
                 found[tid].append(ind)
         if tid == "T1027" and entropy_info.get("high_entropy"):
             found[tid].append("high_entropy_section")
@@ -270,11 +293,12 @@ def map_indicators(symbols: list, strings: list, entropy_info: dict) -> dict:
     mapped = {}
     for tid, evidence in found.items():
         if evidence:
+            unique = sorted(set(evidence))[:MAX_EVIDENCE]
             mapped[tid] = {
                 "name": TECHNIQUES[tid]["name"],
                 "tactics": TECHNIQUES[tid]["tactics"],
-                "evidence": sorted(set(evidence)),
-                "score": min(len(set(evidence)) * 2, 10),
+                "evidence": unique,
+                "score": min(len(unique) * 2, 10),
             }
     return mapped
 
@@ -310,22 +334,23 @@ def analyze(path: str) -> dict:
     if not os.path.isfile(path):
         return {"error": f"File not found: {path}"}
     try:
-        if os.path.getsize(path) > MAX_FILE_SIZE:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return {"error": "Not a regular file"}
+        if st.st_size > MAX_FILE_SIZE:
             return {"error": f"File exceeds {MAX_FILE_SIZE} byte limit"}
+        setuid = bool(st.st_mode & 0o4000)
+        setgid = bool(st.st_mode & 0o2000)
     except OSError as e:
         return {"error": f"Cannot stat file: {e}"}
+
+    if not is_elf(path):
+        return {"error": "Not an ELF binary (missing magic)"}
 
     elf = parse_elf_header_pure(path)
     readelf_data = extract_with_readelf(path)
     strings = extract_strings(path)
     ent = analyze_file_entropy(path)
-
-    try:
-        st = os.stat(path)
-        setuid = bool(st.st_mode & 0o4000)
-        setgid = bool(st.st_mode & 0o2000)
-    except OSError:
-        setuid = setgid = False
 
     symbols = readelf_data.get("symbols", [])
     needed = readelf_data.get("needed", [])
@@ -335,7 +360,7 @@ def analyze(path: str) -> dict:
     if setuid or setgid:
         evidence = ["setuid" if setuid else "setgid"]
         if "T1222.002" in mapped:
-            mapped["T1222.002"]["evidence"] = sorted(set(mapped["T1222.002"]["evidence"] + evidence))
+            mapped["T1222.002"]["evidence"] = sorted(set(mapped["T1222.002"]["evidence"] + evidence))[:MAX_EVIDENCE]
             mapped["T1222.002"]["score"] = max(mapped["T1222.002"]["score"], 6)
         else:
             mapped["T1222.002"] = {
@@ -358,6 +383,7 @@ def analyze(path: str) -> dict:
         "string_count": len(strings),
         "setuid": setuid,
         "setgid": setgid,
+        "readelf_available": readelf_data.get("readelf_available", False),
         "mapped_techniques": mapped,
         "attack_toolchain": chain,
         "summary": {
@@ -370,7 +396,7 @@ def analyze(path: str) -> dict:
 
 def print_report(result: dict, show_chain: bool = True):
     if "error" in result:
-        print(f"[!] {result['error']}")
+        print(f"[!] {result['error']}", file=sys.stderr)
         return
 
     print(f"\n{'='*60}")
@@ -384,6 +410,7 @@ def print_report(result: dict, show_chain: bool = True):
     print(f" Type          : {result['elf'].get('type', 'n/a')}")
     print(f" Entry Point   : {hex(result['elf'].get('entry', 0))}")
     print(f" SetUID/SetGID : {result['setuid']}/{result['setgid']}")
+    print(f" readelf       : {'yes' if result.get('readelf_available') else 'no (fallback)'}")
     print(f" Needed libs   : {', '.join(result['needed_libs'][:8]) or 'none'}")
     print(f" Symbols       : {result['symbol_count']}")
     print(f" Strings       : {result['string_count']}")
@@ -428,6 +455,8 @@ def main():
         print(json.dumps(result, indent=2, default=str))
     else:
         print_report(result, show_chain=not args.no_chain)
+    if "error" in result:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

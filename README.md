@@ -10,11 +10,12 @@ Designed for ethical hacking labs, malware triage, defensive research, and under
 
 - ELF header, section, and dynamic symbol parsing (via `readelf` or pure-Python fallback)
 - String extraction and entropy analysis (with size and memory bounds)
-- Rule-based mapping of indicators → ATT&CK techniques (T1027, T1059.004, T1543.002, T1622, T1574.006, T1105, etc.)
-- Scored attack tool chain generation (Initial Access → Execution → Persistence → Privilege Escalation → Defense Evasion → C2 → Impact)
+- Rule-based mapping of indicators → ATT&CK techniques with reduced false positives (word-boundary + exact symbol matching)
+- Scored attack tool chain generation
 - JSON and human-readable reports
+- Early ELF magic and regular-file checks
+- Non-zero exit on error for scripting
 - No heavy external dependencies beyond standard Linux tools (`readelf`, `strings`)
-- Hard 100 MiB file size limit and bounded string extraction for safety
 
 ## Usage
 
@@ -27,28 +28,6 @@ python3 mitre_linux_analyzer.py /path/to/binary --json
 
 # Full report with suggested tool chain
 python3 mitre_linux_analyzer.py /path/to/binary --chain
-```
-
-## Example Output
-
-```
-[+] Binary: suspicious_elf
-[+] Architecture: x86-64
-[+] Linked: dynamic
-[+] High entropy sections: .text (7.8), .data (7.2)
-[+] Suspicious imports: ptrace, socket, connect, execve
-[+] Mapped techniques:
-    T1027     Obfuscated Files or Information
-    T1622     Debugger Evasion
-    T1059.004 Unix Shell
-    T1105     Ingress Tool Transfer
-    T1573     Encrypted Channel
-[+] Suggested Attack Tool Chain:
-    1. T1203 Exploitation for Client Execution (or dropper)
-    2. T1027 Obfuscated payload
-    3. T1059.004 Unix Shell execution
-    4. T1543.002 Systemd Service (persistence)
-    5. T1573 Encrypted C2
 ```
 
 ## Installation
@@ -71,7 +50,8 @@ Mappings are derived from the [Linux Matrix](https://attack.mitre.org/matrices/e
 
 ## Changelog
 
-- **Audit hardening**: Added 100 MiB file size limit, bounded string extraction (50k), improved ELF header parsing with better error handling, fixed setuid/setgid scoring to merge evidence, optimized indicator matching to avoid giant string concatenations, absolute path resolution.
+- **Production audit (2026-12-30)**: Word-boundary + exact-symbol matching to cut false positives; early ELF magic and regular-file gates; tighter bounds on strings/evidence; non-zero exit on error; exposed readelf availability in results.
+- **Audit hardening (2026-12-02)**: 100 MiB file size limit, bounded string extraction, improved ELF header parsing, fixed setuid/setgid scoring, absolute path resolution.
 
 ## License
 
